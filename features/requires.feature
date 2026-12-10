@@ -11,7 +11,6 @@ Feature: Cron jobs can require tools
   Background:
     Given default Grover setup
 
-  @wip
   Scenario: a job whose required tools are missing does not run and records failed
     Given config:
       | tz                           | America/Chicago                |
@@ -35,7 +34,6 @@ Feature: Cron jobs can require tools
       | level | event            | job            | outcome        |
       | :warn | :cron/job-failed | morning-report | :missing-tools |
 
-  @wip
   Scenario: a job whose required tools are all offered runs as usual
     Given config:
       | tz                           | America/Chicago                |
@@ -57,7 +55,6 @@ Feature: Cron jobs can require tools
       | path                       | value     |
       | morning-report.last-status | succeeded |
 
-  @wip
   Scenario: a tool the crew is not allowed does not satisfy a requirement
     Given config:
       | tz                           | America/Chicago                |

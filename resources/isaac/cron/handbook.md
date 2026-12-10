@@ -31,6 +31,7 @@ Fields on a job:
 | `at` | string | One-shot ISO local datetime; exclusive with `when`. |
 | `dtstart` | string | ISO local datetime anchoring `INTERVAL > 1` and `COUNT` rules (required for either). |
 | `late-window` | string | ISO-8601 duration allowed for a late one-shot (default `PT12H`). |
+| `requires` | list of keywords | Tools that must be offered before the job runs; an exact tool (`:fs/read`) or a namespace glob (`:lens/*`). |
 | `prompt` | string | The prompt text sent when the job fires — required, inline or via companion markdown (see Prompt content, below). |
 | `comm` | string | Comm to deliver the reply through. Optional; must name a comm actually configured under `comms`. |
 | `to` | string | Recipient on that comm. Required for delivery when `comm` is set. Cron enqueues it as the delivery's generic `target` (and `to`), so the format is whatever that comm accepts as a generic `target`; see the comm's own chapter. |
@@ -42,6 +43,30 @@ Fields on a job:
 | `with-model` | string | Overrides the model for this scheduled turn only. |
 | `with-effort` | int | Overrides effort for this scheduled turn only. |
 | `with-context-mode` | keyword | Overrides context mode for this scheduled turn only. |
+
+### Required tools
+
+Set `:requires` when a job cannot produce a meaningful result without a tool.
+Each token must match at least one tool offered to the job's crew under its
+allow/deny policy at fire time. For example, set
+`config set cron.watch-report.requires '[:fs/read :lens/*]'` in EDN config,
+or in a single-file `config/cron/watch-report.md` frontmatter use:
+
+```yaml
+---
+when: "FREQ=DAILY;BYHOUR=6"
+crew: main
+requires: ["lens/*"]
+---
+File the dawn watch.
+```
+
+If a tool is missing or denied, no session or turn is created. The run does
+not wait or retry. The job's `cron.edn` entry records `:last-run` (scheduled
+time), `:last-status :failed`, and `:last-error "required tools unavailable:
+lens/*"` (all missing tokens, in job order); the server log emits
+`:cron/job-failed` at warn with `:outcome :missing-tools` and the same message.
+A job without `:requires` runs as before.
 
 **How to change it.** Set fields with `handbook__configure`, same as any
 config path:

@@ -57,6 +57,12 @@
 
   (around [example] (nexus/-with-nexus {:fs (fs/real-fs)} (example)))
 
+  (it "explains required tools and the failed-run state"
+    (let [chapter (chapter-text)]
+      (should-contain "requires: [\"lens/*\"]" chapter)
+      (should-contain "required tools unavailable:" chapter)
+      (should-contain ":last-status :failed" chapter)))
+
   (it "discovers agent model validation through its pinned manifest"
     (let [manifest (get-in (discovery/builtin-index) [:isaac.agent :manifest])]
       (should-not-be-nil (get-in manifest [:isaac.config/validation-ref :model-exists?]))

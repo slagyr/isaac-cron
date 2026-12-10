@@ -7,6 +7,7 @@
     [isaac.agent.llm.api.grover :as grover]
     [isaac.agent.session.context :as session-ctx]
     [isaac.agent.session.store.spi :as store]
+    [isaac.agent.tool.registry :as tool-registry]
     [isaac.cron.service :as sut]
     [isaac.cron.state :as state]
     [isaac.foundation.config.api :as config]
@@ -181,6 +182,58 @@
               :last-status :succeeded
               :last-error  nil}
              (get (state/read-state "/test/isaac") "health-check")))
+
+  (it "fails before creating a session when two required tools are missing"
+    (let [created (atom false)
+          dispatched (atom false)
+          job {:crew "main" :prompt "Report" :requires [:lens/* :fs/write :fs/read]}
+          cfg {:crew {"main" {:tools {:allow [:fs/read :lens/*]}}}}]
+      (tool-registry/register! {:name "fs__read"})
+      (with-redefs [session-ctx/create-with-resolved-behavior! (fn [& _] (reset! created true))
+                    bridge/dispatch! (fn [& _] (reset! dispatched true))]
+        (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                         cfg "morning-report" job
+                         (java.time.ZonedDateTime/parse "2026-05-25T09:00:00-07:00[America/Phoenix]")))
+      (should= false @created)
+      (should= false @dispatched)
+      (should= {:last-run "2026-05-25T09:00:00-0700"
+                :last-status :failed
+                :last-error "required tools unavailable: lens/*, fs/write"}
+               (get (state/read-state "/test/isaac") "morning-report"))))
+
+  (it "does not count a registered tool denied to this crew"
+    (tool-registry/register! {:name "fs__write"})
+    (with-redefs [session-ctx/create-with-resolved-behavior! (fn [& _] (throw (ex-info "session created" {})))]
+      (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                       {:crew {"main" {:tools {:allow [:fs/read]}}}}
+                       "morning-report" {:crew "main" :prompt "Report" :requires [:fs/write]}
+                       (java.time.ZonedDateTime/parse "2026-05-25T09:00:00-07:00[America/Phoenix]")))
+    (should= "required tools unavailable: fs/write"
+             (:last-error (get (state/read-state "/test/isaac") "morning-report"))))
+
+  (it "accepts a namespace requirement when one permitted tool is offered"
+    (let [job {:crew "main" :prompt "Report" :requires [:lens/*]}
+          cfg {:crew {"main" {:tools {:allow [:lens/*]}}}}]
+      (tool-registry/register! {:name "lens__query"})
+      (with-redefs [session-ctx/create-with-resolved-behavior! (fn [& _] {:id "session-1"})
+                    charge/build (fn [_] {:charge/type :charge})
+                    bridge/dispatch! (fn [_] {:message {:content "Report posted"}})]
+        (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                         cfg "morning-report" job
+                         (java.time.ZonedDateTime/parse "2026-05-25T09:00:00-07:00[America/Phoenix]")))
+      (should= :succeeded (:last-status (get (state/read-state "/test/isaac") "morning-report")))))
+
+  (it "does not resolve tools before firing a job without requirements"
+    (with-redefs [tool-registry/ensure-policy-tools! (fn [& _] (throw (ex-info "unexpected tool resolution" {})))
+                  tool-registry/all-tools (fn [& _] (throw (ex-info "unexpected tool listing" {})))
+                  session-ctx/create-with-resolved-behavior! (fn [& _] {:id "session-1"})
+                  charge/build (fn [_] {:charge/type :charge})
+                  bridge/dispatch! (fn [_] {:message {:content "Done"}})]
+      (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                       {:crew {"main" {:tools {:allow [:fs/read]}}}}
+                       "morning-report" {:crew "main" :prompt "Report"}
+                       (java.time.ZonedDateTime/parse "2026-05-25T09:00:00-07:00[America/Phoenix]")))
+    (should= :succeeded (:last-status (get (state/read-state "/test/isaac") "morning-report"))))
 
   (it "enqueues delivery when a cron job names a comm and recipient"
     (let [enqueued (atom nil)]

@@ -3,6 +3,7 @@
     [c3kit.apron.schema :as schema]
     [clojure.edn :as edn]
     [isaac.foundation.config.validation-lexicon :as validation-lexicon]
+    [isaac.foundation.config.parse :as parse]
     [isaac.foundation.fs :as fs]
     [isaac.foundation.module.discovery :as discovery]
     [isaac.foundation.nexus :as nexus]
@@ -45,6 +46,26 @@
                                 {"health-check" {:when "FREQ=DAILY;BYHOUR=9"
                                                  :crew :main
                                                  :prompt "Run the health checkin."}}))))
+
+  (it "accepts a list of required tool keywords"
+    (should= [:fs/read :lens/*]
+             (:requires (schema/conform {:requires (:requires (cron-job-schema))}
+                                        {:requires [:fs/read :lens/*]}))))
+
+  (it "parses required tool tokens from a markdown job's YAML frontmatter"
+    (let [frontmatter (parse/read-frontmatter-file
+                        {:overlay? true :relative "cron/report.md"
+                         :content "---\nwhen: FREQ=DAILY\ncrew: main\nrequires: [\"lens/*\"]\n---\nReport."}
+                        true false)]
+      (should= "Report." (:body frontmatter))
+      (should= [:lens/*]
+               (:requires (schema/conform {:requires (:requires (cron-job-schema))}
+                                          (:data frontmatter))))))
+
+  (it "rejects a non-list requirement"
+    (should-not-be-nil
+      (-> (schema/conform {:requires (:requires (cron-job-schema))} {:requires :fs/read})
+          :requires schema/error-message)))
 
   (it "accepts a cron job addressed to a registered comm"
     (binding [registered-in/*module-index* comm-module-index
