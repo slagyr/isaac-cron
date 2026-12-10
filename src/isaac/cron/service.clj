@@ -3,18 +3,15 @@
   (:require
     [clojure.string :as str]
     [isaac.agent.bridge.core :as bridge]
-    [isaac.agent.config.defaults :as defaults]
     [isaac.agent.charge :as charge]
     [isaac.agent.comm.delivery.queue :as delivery-queue]
     [isaac.agent.comm.null :as null-comm]
-    [isaac.agent.tool.names :as names]
-    [isaac.agent.tool.registry :as tool-registry]
     [isaac.agent.frequencies :as frequencies]
     [isaac.agent.session.context :as session-ctx]
     [isaac.agent.session.store.spi :as store]
     [isaac.agent.tool.memory :as memory]
-    [isaac.cron.rules :as rules]
     [isaac.cron.state :as state]
+    [isaac.cron.rules :as rules]
     [isaac.foundation.config.mutate :as mutate]
     [isaac.foundation.config.loader :as loader]
     [isaac.foundation.logger :as log]
@@ -118,8 +115,9 @@
   "Resolve the cron job's frequencies to a concrete session key, creating one
    (with crew/tags + :with-* overrides projected) when the policy calls for it.
    Returns {:session-key id} or {:error ... :message ...}."
-  [ctx cfg job-name freq session-store* target]
-  (let [root (:root ctx)]
+  [ctx cfg job-name freq session-store*]
+  (let [root   (:root ctx)
+        target (frequencies/resolve-session-targets freq session-store*)]
     (cond
       (:error target) target
 
@@ -161,56 +159,18 @@
         (if (keyword? error) (name error) (str error)))
       "empty assistant reply"))
 
-(defn- missing-required-tools
-  "Check registered, permitted tools, never policy-only names with no provider behind them."
-  [cfg crew-id required]
-  (when (seq required)
-    (let [global (defaults/tools cfg)
-          local  (get-in cfg [:crew crew-id :tools])
-          index  (:module-index cfg)]
-      ;; Activate lazy tool modules and ask dynamic providers before comparing.
-      (tool-registry/ensure-policy-tools! index
-                                          (concat (names/policy-list (:allow global))
-                                                  (names/policy-list (:allow local))
-                                                  required))
-      (let [offered (->> (tool-registry/all-tools)
-                         (map :name)
-                         (filter #(names/cascade-allowed? global local %)))]
-        (seq (remove (fn [token] (some #(names/matches? token %) offered)) required))))))
-
-(defn- missing-tools-error [missing]
-  (str "required tools unavailable: " (str/join ", " (map #(subs (str %) 1) missing))))
-
 (defn- fire-job! [ctx cfg job-name {:keys [crew prompt comm to] :as job} scheduled-at]
   (let [root           (:root ctx)
         session-store* (or (:session-store ctx) (nexus/get-in [:sessions :store]))
         freq           (job->frequencies job)
-        target         (frequencies/resolve-session-targets freq session-store*)
-        crew-id        (or (:with-crew freq)
-                           (some-> (store/get-session session-store* (:session-key target)) :crew)
-                           (:crew freq) crew (defaults/crew-id cfg))
-        missing        (when-not (:error target)
-                         (missing-required-tools cfg crew-id (:requires job)))
-        error          (when missing (missing-tools-error missing))
-        resolved       (when-not (or (:error target) missing)
-                         (resolve-session-key! ctx cfg job-name freq session-store* target))]
-    (cond
-      missing
+        resolved       (resolve-session-key! ctx cfg job-name freq session-store*)]
+    (if (:error resolved)
       (do
-        (log/warn :cron/job-failed :job (str job-name) :outcome :missing-tools :message error)
+        (log/warn :cron/no-session :job (str job-name) :message (:message resolved))
         (state/write-job-state! root job-name {:last-run    (cron/format-zoned-date-time scheduled-at)
                                                :last-status :failed
-                                               :last-error  error})
-        {:error :missing-tools :message error})
-
-      (:error (or resolved target))
-      (do
-        (log/warn :cron/no-session :job (str job-name) :message (:message (or resolved target)))
-        (state/write-job-state! root job-name {:last-run    (cron/format-zoned-date-time scheduled-at)
-                                               :last-status :failed
-                                               :last-error  (:message (or resolved target))})
-        (or resolved target))
-      :else
+                                               :last-error  (:message resolved)})
+        resolved)
       (let [session-key (:session-key resolved)
             session     (store/get-session session-store* session-key)
             result      (binding [memory/*now* (.toInstant scheduled-at)]
