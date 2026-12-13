@@ -1,10 +1,12 @@
 (ns isaac.cron.service-spec
   (:require
+    [isaac.agent.attention :as attention]
     [isaac.agent.bridge.core :as bridge]
     [isaac.agent.charge :as charge]
     [isaac.agent.comm.delivery.queue :as delivery-queue]
     [isaac.agent.comm.null :as null-comm]
     [isaac.agent.llm.api.grover :as grover]
+    [isaac.agent.tool.memory :as memory]
     [isaac.agent.session.context :as session-ctx]
     [isaac.agent.session.store.spi :as store]
     [isaac.cron.service :as sut]
@@ -150,6 +152,61 @@
               :last-status :failed
               :last-error  "provider unavailable (wall)"}
              (get (state/read-state "/test/isaac") "health-check")))
+
+  (it "records a replied turn missing two tool servers as degraded and notifies per job"
+    (let [notices (atom [])
+          result {:message {:content "Report delivered."}
+                  :unavailable-tool-servers ["zeta" "alpha"]}]
+      (with-redefs [attention/maybe-notify! (fn [cfg key content]
+                                              (swap! notices conj [cfg key content]))]
+        (fire-health-check! result)
+        (fire-health-check! result))
+      (should= {:last-run "2026-05-25T09:00:00-0700"
+                :last-status :degraded
+                :last-error "tool server unavailable: alpha, zeta"}
+               (get (state/read-state "/test/isaac") "health-check"))
+      (should= 2 (count @notices))
+      (should= [:cron/job-degraded "health-check"] (second (first @notices)))
+      (should-contain "alpha, zeta" (last (first @notices)))))
+
+  (it "throttles degraded notices per job for one hour"
+    (attention/clear-throttle!)
+    (let [cfg {:attention {:notify {:comm :discord :target "boiler-room"}}}
+          notices (atom [])
+          now (java.time.Instant/parse "2026-05-25T09:00:00Z")]
+      (with-redefs [session-ctx/create-with-resolved-behavior! (fn [_ _] {:id "session-1"})
+                    charge/build (fn [_] {:charge/type :charge})
+                    bridge/dispatch! (fn [_] {:message {:content "Report."} :unavailable-tool-servers ["lens"]})
+                    delivery-queue/enqueue! (fn [notice] (swap! notices conj notice))]
+        (doseq [[job instant] [["health-check" now]
+                               ["health-check" (.plusSeconds now 60)]
+                               ["vault-sync" (.plusSeconds now 60)]
+                               ["health-check" (.plusSeconds now 3600)]]]
+          (binding [memory/*now* instant]
+            (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                             cfg job {:crew "main" :prompt "Report."}
+                             (java.time.ZonedDateTime/ofInstant instant (java.time.ZoneId/of "UTC")))))
+        (should= 3 (count @notices))
+        (should= [:discord :discord :discord] (mapv :comm @notices))
+        (should-contain "health-check" (:content (first @notices)))
+        (should-contain "vault-sync" (:content (second @notices)))
+        (should-contain "1 more notice swallowed" (:content (last @notices))))
+      (attention/clear-throttle!)))
+
+  (it "leaves a failed turn failed even when tool servers are down"
+    (let [notices (atom [])]
+      (with-redefs [attention/maybe-notify! (fn [& args] (swap! notices conj args))]
+        (fire-health-check! {:error :llm-error :message "provider exploded"
+                             :unavailable-tool-servers ["lens"]}))
+      (should= :failed (get-in (state/read-state "/test/isaac") ["health-check" :last-status]))
+      (should= "provider exploded" (get-in (state/read-state "/test/isaac") ["health-check" :last-error]))
+      (should= [] @notices)))
+
+  (it "clears degraded state after a clean replied turn"
+    (fire-health-check! {:message {:content "Report."} :unavailable-tool-servers ["lens"]})
+    (fire-health-check! {:message {:content "All clear."}})
+    (should= :succeeded (get-in (state/read-state "/test/isaac") ["health-check" :last-status]))
+    (should-be-nil (get-in (state/read-state "/test/isaac") ["health-check" :last-error])))
 
   (it "records suspended silence as an unavailable empty assistant reply"
     (fire-health-check! {:unavailable? true :reason :silence :ended-by :suspended})

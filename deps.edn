@@ -4,7 +4,7 @@
         io.github.slagyr/isaac-foundation {:git/url "https://github.com/slagyr/isaac-foundation.git"
                                           :git/sha "367c9aa85914dfa80bf2aa19f14fbc336663384f"}
         io.github.slagyr/isaac-agent {:git/url "https://github.com/slagyr/isaac-agent.git"
-                                          :git/sha "3233755f0039bd1232ec5053d81f53a17e0b1764"}
+                                          :git/sha "4f448ff41d31a52ac1df6f79b40da8a04ccace59"}
         }
 
  :aliases
@@ -23,7 +23,7 @@
                                                                        :git/sha "367c9aa85914dfa80bf2aa19f14fbc336663384f"
                                                                        :deps/root "spec-support"}
                        io.github.slagyr/isaac-agent-spec              {:git/url "https://github.com/slagyr/isaac-agent.git"
-                                                                       :git/sha "3233755f0039bd1232ec5053d81f53a17e0b1764"
+                                                                       :git/sha "4f448ff41d31a52ac1df6f79b40da8a04ccace59"
                                                                        :deps/root "spec"}
                        io.github.slagyr/isaac-http                  {:git/url "https://github.com/slagyr/isaac-http.git"
                                                                        :git/sha "4fdd535bb7231fa18d7812c6f0d5b2d35fab740c"}
@@ -44,7 +44,7 @@
                                                                           :git/sha "367c9aa85914dfa80bf2aa19f14fbc336663384f"
                                                                           :deps/root "spec-support"}
                            io.github.slagyr/isaac-agent-spec            {:git/url "https://github.com/slagyr/isaac-agent.git"
-                                                                        :git/sha "3233755f0039bd1232ec5053d81f53a17e0b1764"
+                                                                        :git/sha "4f448ff41d31a52ac1df6f79b40da8a04ccace59"
                                                                         :deps/root "spec"}
                            speclj/speclj                                {:mvn/version "3.13.0"}
                            babashka/process                             {:mvn/version "0.5.22"}

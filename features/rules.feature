@@ -159,7 +159,6 @@ Feature: Cron rules — :when (RRULE), :at (one-shot), finite jobs leave
     And the stdout contains "tempest-vault-sync  FREQ=DAILY;BYHOUR=0;BYMINUTE=0               2026-11-17 00:00 CST"
     And the exit code is 0
 
-  @wip
   Scenario: cron list shows how each job's last run went (isaac-qcvp)
     Given the isaac EDN file "config/isaac.edn" contains:
       """

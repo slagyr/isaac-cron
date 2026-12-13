@@ -155,7 +155,6 @@ Feature: Cron jobs
   # says which server, and attention is raised so a person hears the same day.
   # A later clean run clears it the way it clears a failure (below).
 
-  @wip
   Scenario: a cron run without a tool server it may use records degraded and raises attention
     Given config:
       | tz                       | America/Chicago                |

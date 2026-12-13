@@ -2,6 +2,7 @@
 (ns isaac.cron.service
   (:require
     [clojure.string :as str]
+    [isaac.agent.attention :as attention]
     [isaac.agent.bridge.core :as bridge]
     [isaac.agent.charge :as charge]
     [isaac.agent.comm.delivery.queue :as delivery-queue]
@@ -185,15 +186,24 @@
                                            :comm           null-comm/channel})))
             _           (maybe-enqueue-delivery! {:comm comm :to to} result)
             succeeded?  (successful-turn? result)
+            servers     (when succeeded? (seq (sort (map name (:unavailable-tool-servers result)))))
             outcome     (when-not succeeded? (failure-outcome result))
-            error       (when-not succeeded? (failure-summary result))]
+            error       (cond
+                          (not succeeded?) (failure-summary result)
+                          servers (str "tool server unavailable: " (str/join ", " servers)))]
         (when-not succeeded?
           (log/warn :cron/job-failed
                     :job (str job-name)
                     :outcome outcome
                     :message error))
+        (when servers
+          (log/warn :cron/job-degraded :job (str job-name) :servers (vec servers))
+          (attention/maybe-notify! (assoc cfg :root root) [:cron/job-degraded (str job-name)]
+                                   (str "Cron job " job-name " degraded: " error)))
         (state/write-job-state! root job-name {:last-run    (cron/format-zoned-date-time scheduled-at)
-                                               :last-status (if succeeded? :succeeded :failed)
+                                               :last-status (cond (not succeeded?) :failed
+                                                                  servers :degraded
+                                                                  :else :succeeded)
                                                :last-error  error})
         result))))
 

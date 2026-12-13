@@ -139,9 +139,13 @@
     (fn []
       (let [fs*        (cron-server-fs)
             root       (g/get :root)
-            cfg        (merge (load-cron-server-config root fs*)
-                              (when-let [providers (g/get :provider-configs)]
-                                {:providers providers}))
+            cfg        (cond-> (merge (load-cron-server-config root fs*)
+                                      (when-let [providers (g/get :provider-configs)]
+                                        {:providers providers}))
+                         (seq (g/get :unavailable-test-servers))
+                         (assoc-in [:module-index :isaac.tool.test-unavailable :manifest :isaac.agent/tool-providers]
+                                   {:test-unavailable
+                                    {:unavailable 'isaac.agent.session.session-steps/test-unavailable-tool-servers}}))
             now        (ZonedDateTime/parse iso offset-formatter)
             scheduler* (scheduler/create {:clock (fn [] (.toInstant now))})]
         (try
