@@ -148,6 +148,40 @@ Feature: Cron jobs
       | health-check.last-status | failed                   |
       | health-check.last-error  | #"(?i).*empty.*"         |
 
+  # --- isaac-qcvp: a run that lacked a tool server is degraded --------------
+  # The turn ran and replied, so it did not fail; but a tool server its crew
+  # may use was down, so the reply was written without those tools. The turn
+  # result names the servers (isaac-mkc3). Such a run is degraded: the record
+  # says which server, and attention is raised so a person hears the same day.
+  # A later clean run clears it the way it clears a failure (below).
+
+  @wip
+  Scenario: a cron run without a tool server it may use records degraded and raises attention
+    Given config:
+      | tz                       | America/Chicago                |
+      | sessions.naming-strategy | sequential                     |
+      | cron.health-check.when   | FREQ=DAILY;BYHOUR=9;BYMINUTE=0 |
+      | cron.health-check.crew   | main                           |
+      | cron.health-check.prompt | Run the health checkin.        |
+      | attention.notify.comm    | discord                        |
+      | attention.notify.target  | boiler-room                    |
+    And the tool server "lens" is unavailable
+    And the crew "main" allows tools: "lens/*"
+    And the following model responses are queued:
+      | type | content         | model |
+      | text | Health is good. | echo  |
+    When the scheduler ticks at "2026-04-21T09:00:00-0500"
+    Then the isaac file "cron.edn" EDN contains:
+      | path                     | value                         |
+      | health-check.last-run    | 2026-04-21T09:00:00-0500      |
+      | health-check.last-status | degraded                      |
+      | health-check.last-error  | tool server unavailable: lens |
+    And the only file in "comm/delivery/pending" EDN contains:
+      | path    | value                              |
+      | comm    | :discord                           |
+      | target  | boiler-room                        |
+      | content | contains "health-check" and "lens" |
+
   Scenario: a successful cron run clears a previous failure (isaac-7ngj)
     Given config:
       | tz                       | America/Chicago         |

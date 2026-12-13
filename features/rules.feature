@@ -159,6 +159,26 @@ Feature: Cron rules — :when (RRULE), :at (one-shot), finite jobs leave
     And the stdout contains "tempest-vault-sync  FREQ=DAILY;BYHOUR=0;BYMINUTE=0               2026-11-17 00:00 CST"
     And the exit code is 0
 
+  @wip
+  Scenario: cron list shows how each job's last run went (isaac-qcvp)
+    Given the isaac EDN file "config/isaac.edn" contains:
+      """
+      {:tz "America/Chicago"
+       :cron {:standup    {:when "FREQ=WEEKLY;BYDAY=TU,TH;BYHOUR=9;BYMINUTE=0" :crew :main :prompt "Stand-up notes."}
+              :vault-sync {:when "FREQ=DAILY;BYHOUR=0;BYMINUTE=0" :crew :main :prompt "Sync the vault."}}}
+      """
+    And the isaac EDN file "cron.edn" contains:
+      | path                | value                         |
+      | standup.last-run    | 2026-11-12T09:00:00-0600      |
+      | standup.last-status | degraded                      |
+      | standup.last-error  | tool server unavailable: lens |
+    And the clock is fixed at "2026-11-16T08:00:00-06:00"
+    When isaac is run with "cron list"
+    Then the stdout contains "NAME        WHEN                                         NEXT                  LAST"
+    And the stdout contains "standup     FREQ=WEEKLY;BYDAY=TU,TH;BYHOUR=9;BYMINUTE=0  2026-11-17 09:00 CST  degraded"
+    And the stdout contains "vault-sync  FREQ=DAILY;BYHOUR=0;BYMINUTE=0               2026-11-17 00:00 CST  -"
+    And the exit code is 0
+
   Scenario: cron list with no jobs says so (isaac-y3go)
     Given the isaac EDN file "config/isaac.edn" contains:
       """
