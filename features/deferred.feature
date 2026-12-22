@@ -25,7 +25,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | name   | crew |
       | harbor | main |
 
-  @wip
   Scenario: a tick on a busy session is recorded as deferred, not failed
     Given session "harbor" is in flight
     When the scheduler ticks at "2026-04-21T06:00:00-0500"
@@ -42,7 +41,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | event            |
       | :cron/job-failed |
 
-  @wip
   Scenario: the held turn's reply is delivered when the turn ends
     Given config:
       | key                          | value  |
@@ -69,7 +67,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | level | event               | job          | held-id |
       | :info | :cron/job-succeeded | watch-report | #*      |
 
-  @wip
   Scenario: a held turn that fails settles its job as failed
     Given config:
       | key                          | value  |
@@ -89,7 +86,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
     And the isaac file "cron.edn" does not contain "held-id"
     And the directory "comm/delivery/pending" has exactly 0 files
 
-  @wip
   Scenario: the next tick delivers a finished held turn's stored reply, then fires
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path    | value                  |
@@ -121,7 +117,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | watch-report.last-status | succeeded                |
     And the isaac file "cron.edn" does not contain "held-id"
 
-  @wip
   Scenario: a delivered reply leaves the turn record and is never delivered again
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path    | value                  |
@@ -152,7 +147,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | reply-cleared | :delivered |
       | reply-chars   | 17         |
 
-  @wip
   Scenario: a held turn that ended in error settles as failed with its reason
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path    | value                  |
@@ -178,7 +172,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | path    | value                |
       | content | Next watch clear.    |
 
-  @wip
   Scenario: the stored reply is found through the turn that resumed the held one
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path       | value                  |
@@ -211,7 +204,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | path          | value      |
       | reply-cleared | :delivered |
 
-  @wip
   Scenario: a tick is skipped while the held turn is still queued
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path    | value                  |
@@ -237,7 +229,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | watch-report.last-status | deferred                 |
       | watch-report.held-id     | dawn-1                   |
 
-  @wip
   Scenario: a tick is skipped while the held turn is running
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path    | value                  |
@@ -263,7 +254,6 @@ Feature: A cron run held behind a busy session is settled when its turn ends (is
       | watch-report.last-status | deferred                 |
       | watch-report.held-id     | dawn-1                   |
 
-  @wip
   Scenario: a held turn parked on weather keeps its job waiting, however long the outage
     Given the isaac EDN file "turns/dawn-1.edn" exists with:
       | path    | value                  |

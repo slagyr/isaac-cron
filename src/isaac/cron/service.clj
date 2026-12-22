@@ -6,11 +6,12 @@
     [isaac.agent.bridge.core :as bridge]
     [isaac.agent.charge :as charge]
     [isaac.agent.comm.delivery.queue :as delivery-queue]
-    [isaac.agent.comm.null :as null-comm]
+    [isaac.agent.comm.protocol :as comm]
     [isaac.agent.frequencies :as frequencies]
     [isaac.agent.session.context :as session-ctx]
     [isaac.agent.session.store.spi :as store]
     [isaac.agent.tool.memory :as memory]
+    [isaac.agent.turn.queue :as turn-queue]
     [isaac.cron.state :as state]
     [isaac.cron.rules :as rules]
     [isaac.foundation.config.mutate :as mutate]
@@ -142,6 +143,12 @@
        (not (:unavailable? result))
        (boolean (assistant-content result))))
 
+(defn- deferred-turn? [result]
+  ;; The bridge holds a turn behind a busy session and returns at once with
+  ;; {:dispatched? false :reason :waiting-session :held-id ...}; the turn runs
+  ;; later from the queue. That is a deferral, not an empty reply.
+  (and (false? (:dispatched? result)) (= :waiting-session (:reason result))))
+
 (defn- failure-outcome [result]
   (cond
     (:unavailable? result) :unavailable
@@ -160,52 +167,185 @@
         (if (keyword? error) (name error) (str error)))
       "empty assistant reply"))
 
-(defn- fire-job! [ctx cfg job-name {:keys [crew prompt comm to] :as job} scheduled-at]
-  (let [root           (:root ctx)
-        session-store* (or (:session-store ctx) (nexus/get-in [:sessions :store]))
-        freq           (job->frequencies job)
-        resolved       (resolve-session-key! ctx cfg job-name freq session-store*)]
-    (if (:error resolved)
-      (do
-        (log/warn :cron/no-session :job (str job-name) :message (:message resolved))
-        (state/write-job-state! root job-name {:last-run    (cron/format-zoned-date-time scheduled-at)
-                                               :last-status :failed
-                                               :last-error  (:message resolved)})
-        resolved)
-      (let [session-key (:session-key resolved)
-            session     (store/get-session session-store* session-key)
-            result      (binding [memory/*now* (.toInstant scheduled-at)]
-                          (bridge/dispatch!
-                            (charge/build {:session-key    session-key
-                                           :input          prompt
-                                           :config         (assoc cfg :root root)
-                                           :crew           (or (:with-crew freq) (:crew session) crew)
-                                           :model-override (:with-model freq)
-                                           :guidance       cron-guidance
-                                           :origin         {:kind :cron :name (str job-name)}
-                                           :comm           null-comm/channel})))
-            _           (maybe-enqueue-delivery! {:comm comm :to to} result)
-            succeeded?  (successful-turn? result)
-            servers     (when succeeded? (seq (sort (map name (:unavailable-tool-servers result)))))
-            outcome     (when-not succeeded? (failure-outcome result))
-            error       (cond
-                          (not succeeded?) (failure-summary result)
-                          servers (str "tool server unavailable: " (str/join ", " servers)))]
-        (when-not succeeded?
-          (log/warn :cron/job-failed
-                    :job (str job-name)
-                    :outcome outcome
-                    :message error))
-        (when servers
-          (log/warn :cron/job-degraded :job (str job-name) :servers (vec servers))
+(defn- run-label [scheduled-at]
+  (cron/format-zoned-date-time scheduled-at))
+
+(defn- record-outcome!
+  "Settles one cron run from its turn result: delivery, log and state. held-id
+   is the queued turn being settled, or nil for a turn that ran directly. A
+   turn that replied without a tool server it may use is degraded."
+  [root cfg job-name {:keys [comm to]} run-at held-id result]
+  (maybe-enqueue-delivery! {:comm comm :to to} result)
+  (let [succeeded? (successful-turn? result)
+        servers    (when succeeded? (seq (sort (map name (:unavailable-tool-servers result)))))
+        error      (cond
+                     (not succeeded?) (failure-summary result)
+                     servers          (str "tool server unavailable: " (str/join ", " servers)))]
+    (cond
+      (not succeeded?)
+      (log/warn :cron/job-failed
+                :job (str job-name)
+                :outcome (failure-outcome result)
+                :message error
+                :held-id held-id)
+
+      servers
+      (do (log/warn :cron/job-degraded :job (str job-name) :servers (vec servers) :held-id held-id)
           (attention/maybe-notify! (assoc cfg :root root) [:cron/job-degraded (str job-name)]
                                    (str "Cron job " job-name " degraded: " error)))
-        (state/write-job-state! root job-name {:last-run    (cron/format-zoned-date-time scheduled-at)
-                                               :last-status (cond (not succeeded?) :failed
-                                                                  servers :degraded
-                                                                  :else :succeeded)
-                                               :last-error  error})
-        result))))
+
+      :else
+      (log/info :cron/job-succeeded :job (str job-name) :held-id held-id))
+    (state/update-job-state! root job-name
+                             #(-> (merge % {:last-run    run-at
+                                            :last-status (cond (not succeeded?) :failed
+                                                               servers          :degraded
+                                                               :else            :succeeded)
+                                            :last-error  error})
+                                  (dissoc :held-id)))))
+
+;; region ----- Deferred completion -----
+
+;; A turn held behind a busy session keeps the charge's comm as the queue's
+;; live comm, and the woken turn ends on it (isaac.agent.turn.queue/live-comm).
+;; Cron's comm is that completion hook: on-turn-end settles the deferred job.
+(deftype CronComm [on-end])
+
+(extend CronComm
+  comm/Comm
+  (merge comm/defaults
+         {:on-turn-end (fn [^CronComm this _session-key result] ((.-on-end this) result))
+          :send!       (fn [_ _] {:ok false :transient? false})}))
+
+(defn- settle-deferred! [root cfg job-name job run-at held-id result]
+  (when (= held-id (:held-id (get (state/read-state root) (str job-name))))
+    (record-outcome! root cfg job-name job run-at held-id result)))
+
+(defn- parked?
+  "A turn ending that is only a weather park: isaac-agent re-drives it later
+   and finishes its record then, so the deferred job keeps waiting on it."
+  [result]
+  (= "suspended" (:stopReason result)))
+
+(defn- completion-hook
+  "Returns [comm arm!]. The comm remembers a turn end that comes before
+   arm! is called; arm! settles it once the deferral has been recorded."
+  [root cfg job-name job run-at]
+  (let [slot   (atom {:phase :dispatching})
+        on-end (fn [result]
+                 (when-not (parked? result)
+                   (let [[old] (swap-vals! slot #(if (= :armed (:phase %))
+                                                   (assoc % :phase :settled)
+                                                   (assoc % :phase :ended :result result)))]
+                     (when (= :armed (:phase old))
+                       (settle-deferred! root cfg job-name job run-at (:held-id old) result)))))
+        arm!   (fn [held-id]
+                 (let [[old] (swap-vals! slot #(if (= :ended (:phase %))
+                                                 (assoc % :phase :settled)
+                                                 {:phase :armed :held-id held-id}))]
+                   (when (= :ended (:phase old))
+                     (settle-deferred! root cfg job-name job run-at held-id (:result old)))))]
+    [(->CronComm on-end) arm!]))
+
+(def ^:private waiting-states #{:queued :held :waiting-session :running})
+
+(def ^:private max-hops 4)
+
+(defn- resolve-held-record
+  "The record that carries a held turn's ending. A boot resume closes the
+   interrupted record with :resumed-by; a coalesced member points
+   :merged-into the record that ran. Follows at most max-hops pointers."
+  [held-id]
+  (loop [record (turn-queue/read-held held-id)
+         hops   0]
+    (let [next-id (or (:resumed-by record) (:merged-into record))]
+      (if (and next-id (< hops max-hops))
+        (recur (turn-queue/read-held next-id) (inc hops))
+        record))))
+
+(defn- stored-result
+  "A turn result rebuilt from a finished record: its stored reply (isaac-agent
+   keeps it once the live comm is gone, e.g. after a restart) or its error."
+  [{:keys [state outcome reply reason]}]
+  (when (= :finished state)
+    (cond
+      (and (= :ok outcome) reply) {:content reply}
+      (= :error outcome)          {:error :error :message reason})))
+
+(defn- pending-held-id
+  "The job's previous deferred turn id while waiting, running or parked.
+   Only a finished turn is reconciled and delivered; never discard a live
+   weather continuation because a cron clock crossed a timeout."
+  [root cfg job-name job]
+  (let [job-state (get (state/read-state root) (str job-name))]
+    (when-let [held-id (:held-id job-state)]
+      (let [record (binding [turn-queue/*root* root] (resolve-held-record held-id))
+            stored (stored-result record)]
+        (if (or (contains? waiting-states (:state record))
+                (= :suspended (:state record)))
+          held-id
+          (do (log/info :cron/held-settled
+                        :job (str job-name)
+                        :held-id held-id
+                        :state (:state record)
+                        :outcome (:outcome record)
+                        :delivered? (contains? stored :content))
+              (when (and stored
+                         (settle-deferred! root cfg job-name job (:last-run job-state) held-id stored)
+                         (contains? stored :content))
+                (binding [turn-queue/*root* root]
+                  (turn-queue/clear-reply! (:id record) :delivered)))
+              nil))))))
+
+;; endregion ^^^^^ Deferred completion ^^^^^
+
+(defn- dispatch-job! [ctx cfg job-name {:keys [crew prompt] :as job} scheduled-at session-store* freq session-key]
+  (let [root          (:root ctx)
+        run-at        (run-label scheduled-at)
+        session       (store/get-session session-store* session-key)
+        [comm* arm!]  (completion-hook root cfg job-name job run-at)
+        _             (log/info :cron/job-fired :job (str job-name) :session session-key :scheduled-at run-at)
+        result        (binding [memory/*now* (.toInstant scheduled-at)]
+                        (bridge/dispatch!
+                          (charge/build {:session-key    session-key
+                                         :input          prompt
+                                         :config         (assoc cfg :root root)
+                                         :crew           (or (:with-crew freq) (:crew session) crew)
+                                         :model-override (:with-model freq)
+                                         :guidance       cron-guidance
+                                         :origin         {:kind :cron :name (str job-name)}
+                                         :comm           comm*})))]
+    (if (deferred-turn? result)
+      (do
+        (log/info :cron/job-deferred
+                  :job (str job-name)
+                  :reason (:reason result)
+                  :held-id (:held-id result))
+        (state/write-job-state! root job-name {:last-run    run-at
+                                               :last-status :deferred
+                                               :last-error  nil
+                                               :held-id     (:held-id result)})
+        (arm! (:held-id result)))
+      (record-outcome! root cfg job-name job run-at nil result))
+    result))
+
+(defn- fire-job! [ctx cfg job-name job scheduled-at]
+  (let [root (:root ctx)]
+    (if-let [held-id (pending-held-id root cfg job-name job)]
+      (do
+        (log/info :cron/job-skipped :job (str job-name) :held-id held-id :scheduled-at (run-label scheduled-at))
+        {:skipped? true :held-id held-id})
+      (let [session-store* (or (:session-store ctx) (nexus/get-in [:sessions :store]))
+            freq           (job->frequencies job)
+            resolved       (resolve-session-key! ctx cfg job-name freq session-store*)]
+        (if (:error resolved)
+          (do
+            (log/warn :cron/no-session :job (str job-name) :message (:message resolved))
+            (state/write-job-state! root job-name {:last-run    (run-label scheduled-at)
+                                                   :last-status :failed
+                                                   :last-error  (:message resolved)})
+            resolved)
+          (dispatch-job! ctx cfg job-name job scheduled-at session-store* freq (:session-key resolved)))))))
 
 (defn- remove-finite! [ctx job-name job now status]
   (let [root (:root ctx)

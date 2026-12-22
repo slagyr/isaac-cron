@@ -5,16 +5,20 @@
     [isaac.agent.charge :as charge]
     [isaac.agent.comm.delivery.queue :as delivery-queue]
     [isaac.agent.comm.null :as null-comm]
+    [isaac.agent.comm.protocol :as comm]
     [isaac.agent.llm.api.grover :as grover]
     [isaac.agent.tool.memory :as memory]
     [isaac.agent.session.context :as session-ctx]
     [isaac.agent.session.store.spi :as store]
+    [isaac.agent.turn.queue :as turn-queue]
+    [isaac.agent.turn.worker :as worker]
     [isaac.cron.service :as sut]
     [isaac.cron.state :as state]
     [isaac.foundation.config.api :as config]
     [isaac.foundation.config.loader :as loader]
     [isaac.foundation.config.runtime :as runtime]
     [isaac.foundation.fs :as fs]
+    [isaac.foundation.logger :as log]
     [isaac.foundation.nexus :as nexus]
     [isaac.foundation.scheduler.runtime :as scheduler-core]
     [isaac.foundation.spec-helper :as helper]
@@ -132,7 +136,8 @@
                          {:crew "main" :prompt "Run the health checkin."}
                          (java.time.ZonedDateTime/parse "2026-05-25T09:00:00-07:00[America/Phoenix]")))
       (should= {:kind :cron :name "health-check"} (:origin @built))
-      (should= null-comm/channel (:comm @built))
+      (should-not= null-comm/channel (:comm @built))
+      (should (satisfies? comm/Comm (:comm @built)))
       (should= "Scheduled cron turn; the user may not see your reply." (:guidance @built))
       (should= {:charge/type :charge} @routed)))
 
@@ -228,6 +233,535 @@
               :last-status :failed
               :last-error  "empty assistant reply"}
              (get (state/read-state "/test/isaac") "health-check")))
+
+  (it "records a turn held behind a busy session as deferred, not an empty reply"
+    (fire-health-check! {:dispatched? false :reason :waiting-session :held-id "held-1"})
+    (should= {:last-run    "2026-05-25T09:00:00-0700"
+              :last-status :deferred
+              :last-error  nil
+              :held-id     "held-1"}
+             (get (state/read-state "/test/isaac") "health-check")))
+
+  (it "logs a held scheduled turn as deferred with its held id instead of failed"
+    (fire-health-check! {:dispatched? false :reason :waiting-session :held-id "held-1"})
+    (let [events (map :event @log/captured-logs)
+          entry  (first (filter #(= :cron/job-deferred (:event %)) @log/captured-logs))]
+      (should-not-contain :cron/job-failed events)
+      (should= "health-check" (:job entry))
+      (should= "held-1" (:held-id entry))
+      (should= :waiting-session (:reason entry))))
+
+  (describe "deferred completion"
+
+    (defn- fire-deferred!
+      "Fires watch-report on a busy session: dispatch! queues it as held-1.
+       before-return runs inside dispatch! with the cron comm. Returns the comm."
+      ([] (fire-deferred! (fn [_])))
+      ([before-return]
+       (let [cron-comm (atom nil)]
+         (with-redefs [session-ctx/create-with-resolved-behavior! (fn [_ _] {:id "session-1"})
+                       charge/build                               (fn [request] {:charge/type :charge :comm (:comm request)})
+                       bridge/dispatch!                           (fn [c]
+                                                                    (reset! cron-comm (:comm c))
+                                                                    (before-return (:comm c))
+                                                                    {:dispatched? false :reason :waiting-session :held-id "held-1"})]
+           (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                            {:defaults {:frequencies {:crew "main"}}}
+                            "watch-report"
+                            {:crew "main" :prompt "File the dawn watch." :comm "longwave" :to "captain"}
+                            (java.time.ZonedDateTime/parse "2026-05-25T06:00:00-07:00[America/Phoenix]")))
+         @cron-comm)))
+
+    (defn- watch-state [] (get (state/read-state "/test/isaac") "watch-report"))
+    (defn- events [] (map :event @log/captured-logs))
+    (defn- entry [event] (last (filter #(= event (:event %)) @log/captured-logs)))
+    (defn- delivered [] (map #(select-keys % [:comm :to :content]) (delivery-queue/list-pending)))
+
+    (it "settles a deferred job as succeeded, delivers its reply and clears the held id when the queued turn ends"
+      (let [cron-comm (fire-deferred!)]
+        (should= :deferred (:last-status (watch-state)))
+        (comm/on-turn-end cron-comm "session-1" {:response {:content "Dawn watch clear."}})
+        (should= {:last-run    "2026-05-25T06:00:00-0700"
+                  :last-status :succeeded
+                  :last-error  nil}
+                 (watch-state))
+        (should= [{:comm "longwave" :to "captain" :content "Dawn watch clear."}] (delivered))
+        (should= "held-1" (:held-id (entry :cron/job-succeeded)))
+        (should= "watch-report" (:job (entry :cron/job-succeeded)))))
+
+    (it "records a deferred job as failed with the queued turn's real outcome"
+      (let [cron-comm (fire-deferred!)]
+        (comm/on-turn-end cron-comm "session-1" {:error :llm-error :message "context length exceeded"})
+        (should= {:last-run    "2026-05-25T06:00:00-0700"
+                  :last-status :failed
+                  :last-error  "context length exceeded"}
+                 (watch-state))
+        (should= [] (delivered))
+        (should= {:job "watch-report" :outcome :error :message "context length exceeded" :held-id "held-1"}
+                 (select-keys (entry :cron/job-failed) [:job :outcome :message :held-id]))
+        (should-not-contain :cron/job-succeeded (events))))
+
+    (it "records a deferred job as degraded when its queued turn replied without a tool server"
+      (let [notices   (atom [])
+            cron-comm (fire-deferred!)]
+        (with-redefs [attention/maybe-notify! (fn [_ key content] (swap! notices conj [key content]))]
+          (comm/on-turn-end cron-comm "session-1" {:response {:content "Dawn watch clear."}
+                                                   :unavailable-tool-servers ["lens"]}))
+        (should= {:last-run    "2026-05-25T06:00:00-0700"
+                  :last-status :degraded
+                  :last-error  "tool server unavailable: lens"}
+                 (watch-state))
+        (should= [{:comm "longwave" :to "captain" :content "Dawn watch clear."}] (delivered))
+        (should= [[:cron/job-degraded "watch-report"]] (mapv first @notices))
+        (should= "held-1" (:held-id (entry :cron/job-degraded)))
+        (should-not-contain :cron/job-succeeded (events))))
+
+    (it "gives the cron comm no outbound channel: a send fails permanently, never retried"
+      (should= {:ok false :transient? false} (comm/send! (fire-deferred!) {:content "x"})))
+
+    (it "settles a queued turn that ends before dispatch returns instead of leaving it deferred"
+      (fire-deferred! #(comm/on-turn-end % "session-1" {:response {:content "Dawn watch clear."}}))
+      (should= {:last-run    "2026-05-25T06:00:00-0700"
+                :last-status :succeeded
+                :last-error  nil}
+               (watch-state))
+      (should= 1 (count (delivered))))
+
+    (it "ignores a turn end for a held id the job no longer tracks"
+      (let [cron-comm (fire-deferred!)]
+        (state/write-job-state! "/test/isaac" "watch-report" {:held-id "held-2"})
+        (comm/on-turn-end cron-comm "session-1" {:response {:content "Stale."}})
+        (should= :deferred (:last-status (watch-state)))
+        (should= "held-2" (:held-id (watch-state)))
+        (should= [] (delivered))))
+
+    (it "settles each deferral once: a second turn end changes nothing"
+      (let [cron-comm (fire-deferred!)]
+        (comm/on-turn-end cron-comm "session-1" {:response {:content "Dawn watch clear."}})
+        (state/write-job-state! "/test/isaac" "watch-report" {:last-status :deferred :held-id "held-1"})
+        (comm/on-turn-end cron-comm "session-1" {:error :llm-error :message "late"})
+        (should= :deferred (:last-status (watch-state)))
+        (should= 1 (count (delivered)))))
+
+    (it "clears a stale held id when a later tick succeeds"
+      (state/write-job-state! "/test/isaac" "health-check" {:last-run    "2026-05-24T09:00:00-0700"
+                                                            :last-status :deferred
+                                                            :last-error  nil
+                                                            :held-id     "held-0"})
+      (fire-health-check! {:response {:content "Health is good."}})
+      (should= {:last-run    "2026-05-25T09:00:00-0700"
+                :last-status :succeeded
+                :last-error  nil}
+               (get (state/read-state "/test/isaac") "health-check")))
+
+    (it "skips a tick while the job's previous deferred turn is still queued"
+      (binding [turn-queue/*root* "/test/isaac"]
+        (turn-queue/enqueue! {:id "held-0" :session "session-1" :input "x" :state :waiting-session}))
+      (state/write-job-state! "/test/isaac" "health-check" {:last-status :deferred :held-id "held-0"})
+      (let [dispatched (atom 0)]
+        (with-redefs [session-ctx/create-with-resolved-behavior! (fn [_ _] {:id "session-1"})
+                      charge/build                               (fn [_] {:charge/type :charge})
+                      bridge/dispatch!                           (fn [_] (swap! dispatched inc) {})]
+          (should= {:skipped? true :held-id "held-0"}
+                   (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                                    {:defaults {:frequencies {:crew "main"}}}
+                                    "health-check"
+                                    {:crew "main" :prompt "Run the health checkin."}
+                                    (java.time.ZonedDateTime/parse "2026-05-25T09:00:00-07:00[America/Phoenix]"))))
+        (should= 0 @dispatched)
+        (should= {:last-status :deferred :held-id "held-0"} (get (state/read-state "/test/isaac") "health-check"))
+        (should= {:job "health-check" :held-id "held-0" :scheduled-at "2026-05-25T09:00:00-0700"}
+                 (select-keys (entry :cron/job-skipped) [:job :held-id :scheduled-at]))
+        (should-not-contain :cron/job-fired (events))))
+
+    (it "skips a tick while the previous deferred turn is running"
+      (binding [turn-queue/*root* "/test/isaac"]
+        (turn-queue/enqueue! {:id "held-0" :session "session-1" :input "x" :state :running}))
+      (state/write-job-state! "/test/isaac" "health-check" {:last-status :deferred :held-id "held-0"})
+      (should= {:skipped? true :held-id "held-0"} (fire-health-check! {:response {:content "x"}})))
+
+    (it "fires again once the previous deferred turn has finished, logging how it ended"
+      (binding [turn-queue/*root* "/test/isaac"]
+        (turn-queue/enqueue! {:id "held-0" :session "session-1" :input "x" :state :finished :outcome :ok}))
+      (state/write-job-state! "/test/isaac" "health-check" {:last-status :deferred :held-id "held-0"})
+      (fire-health-check! {:response {:content "Health is good."}})
+      (should= :succeeded (:last-status (get (state/read-state "/test/isaac") "health-check")))
+      (should= {:job "health-check" :held-id "held-0" :state :finished :outcome :ok}
+               (select-keys (entry :cron/held-settled) [:job :held-id :state :outcome]))
+      (should-not-contain :cron/job-skipped (events)))
+
+    (it "logs each fire with its job, session and scheduled time, and each direct success"
+      (fire-health-check! {:response {:content "Health is good."}})
+      (should= {:job "health-check" :session "session-1" :scheduled-at "2026-05-25T09:00:00-0700"}
+               (select-keys (entry :cron/job-fired) [:job :session :scheduled-at]))
+      (should= {:job "health-check" :held-id nil}
+               (select-keys (entry :cron/job-succeeded) [:job :held-id]))
+      (should-not-contain :cron/job-failed (events)))
+
+    (it "does not log success for a failed fire"
+      (fire-health-check! {:error :llm-error :message "boom"})
+      (should-contain :cron/job-fired (events))
+      (should-not-contain :cron/job-succeeded (events)))
+
+    ;; After a restart the live comm is gone: the queued turn still runs,
+    ;; and isaac-agent stores its final reply on the turn record
+    ;; (experiments/turn-reply-persist). The next tick delivers it.
+    (defn- held-record! [record]
+      (binding [turn-queue/*root* "/test/isaac"]
+        (turn-queue/enqueue! (merge {:session "session-1" :input "File the dawn watch."} record))))
+
+    (defn- deferred-at-dawn! [held-id]
+      (state/write-job-state! "/test/isaac" "watch-report" {:last-run    "2026-05-25T06:00:00-0700"
+                                                            :last-status :deferred
+                                                            :last-error  nil
+                                                            :held-id     held-id}))
+
+    (defn- tick-watch! [result]
+      (with-redefs [session-ctx/create-with-resolved-behavior! (fn [_ _] {:id "session-1"})
+                    charge/build                               (fn [_] {:charge/type :charge})
+                    bridge/dispatch!                           (fn [_] result)]
+        (#'sut/fire-job! {:root "/test/isaac" :session-store (store/create "/test/isaac")}
+                         {:defaults {:frequencies {:crew "main"}}}
+                         "watch-report"
+                         {:crew "main" :prompt "File the dawn watch." :comm "longwave" :to "captain"}
+                         (java.time.ZonedDateTime/parse "2026-05-25T06:30:00-07:00[America/Phoenix]"))))
+
+    (defn- contents [] (map :content (delivered)))
+
+    (it "delivers the reply a held turn stored after a restart, marks it succeeded and clears the id, then fires"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Dawn watch clear." "Half-hour watch clear."]) (frequencies (contents)))
+      (should-contain {:comm "longwave" :to "captain" :content "Dawn watch clear."} (delivered))
+      (should= ["held-0" nil] (map :held-id (filter #(= :cron/job-succeeded (:event %)) @log/captured-logs)))
+      (should= {:job "watch-report" :held-id "held-0" :state :finished :outcome :ok :delivered? true}
+               (select-keys (entry :cron/held-settled) [:job :held-id :state :outcome :delivered?]))
+      (should= {:last-run    "2026-05-25T06:30:00-0700"
+                :last-status :succeeded
+                :last-error  nil}
+               (watch-state)))
+
+    (it "settles the stored reply against the deferred tick's own run"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (deferred-at-dawn! "held-0")
+      (let [writes (atom [])
+            write! state/update-job-state!]
+        (with-redefs [state/update-job-state! (fn [root job f] (swap! writes conj (f {})) (write! root job f))]
+          (tick-watch! {:response {:content "Half-hour watch clear."}}))
+        (should= "2026-05-25T06:00:00-0700" (:last-run (first @writes)))
+        (should= :succeeded (:last-status (first @writes)))))
+
+    (it "delivers a stored reply exactly once across two ticks"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (tick-watch! {:response {:content "Hour watch clear."}})
+      (should= 1 (count (filter #{"Dawn watch clear."} (contents))))
+      (should= 1 (count (filter #(= :cron/held-settled (:event %)) @log/captured-logs)))
+      (should-not-contain :held-id (watch-state)))
+
+    (it "does not deliver a stored reply the live comm already settled"
+      (held-record! {:id "held-1" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (let [cron-comm (fire-deferred!)]
+        (comm/on-turn-end cron-comm "session-1" {:response {:content "Dawn watch clear."}})
+        (tick-watch! {:response {:content "Half-hour watch clear."}})
+        (should= (frequencies ["Dawn watch clear." "Half-hour watch clear."]) (frequencies (contents)))
+        (should-not-contain :cron/held-settled (events))))
+
+    (it "settles a held turn that ended in error after a restart as failed with its reason"
+      (held-record! {:id "held-0" :state :finished :outcome :error :reason "context length exceeded" :reply "partial"})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= {:job "watch-report" :outcome :error :message "context length exceeded" :held-id "held-0"}
+               (select-keys (entry :cron/job-failed) [:job :outcome :message :held-id]))
+      (should= false (:delivered? (entry :cron/held-settled)))
+      (should= (frequencies ["Half-hour watch clear."]) (frequencies (contents))))
+
+    (it "does not settle a held turn parked as suspended, even with an error outcome"
+      (held-record! {:id "held-0" :state :suspended :outcome :error :reason "weather"})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should-not-contain :cron/job-failed (events)))
+
+    (it "follows a boot resume to the record that carries the reply"
+      (held-record! {:id "held-0" :state :finished :outcome :interrupted :resumed-by "held-0r"})
+      (held-record! {:id "held-0r" :state :finished :outcome :ok :reply "Dawn watch clear." :resumes "held-0"})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Dawn watch clear." "Half-hour watch clear."]) (frequencies (contents))))
+
+    (it "skips while the resumed turn is still running"
+      (held-record! {:id "held-0" :state :finished :outcome :interrupted :resumed-by "held-0r"})
+      (held-record! {:id "held-0r" :state :running :resumes "held-0"})
+      (deferred-at-dawn! "held-0")
+      (should= {:skipped? true :held-id "held-0"} (tick-watch! {:response {:content "x"}}))
+      (should= [] (contents)))
+
+    (it "follows a coalesced turn to the record that carries the reply"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :merged-into "c-1"})
+      (held-record! {:id "c-1" :state :finished :outcome :ok :reply "Both answered."})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Both answered." "Half-hour watch clear."]) (frequencies (contents))))
+
+    (it "stops following a pointer cycle and fires without delivering"
+      (held-record! {:id "held-0" :state :finished :outcome :interrupted :resumed-by "held-0b"})
+      (held-record! {:id "held-0b" :state :finished :outcome :interrupted :resumed-by "held-0"})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Half-hour watch clear."]) (frequencies (contents)))
+      (should= false (:delivered? (entry :cron/held-settled)))
+      (should-not-contain :cron/job-failed (events)))
+
+    (it "follows up to four pointers"
+      (held-record! {:id "h0" :state :finished :outcome :interrupted :resumed-by "h1"})
+      (held-record! {:id "h1" :state :finished :outcome :interrupted :resumed-by "h2"})
+      (held-record! {:id "h2" :state :finished :outcome :interrupted :resumed-by "h3"})
+      (held-record! {:id "h3" :state :finished :outcome :interrupted :resumed-by "h4"})
+      (held-record! {:id "h4" :state :finished :outcome :ok :reply "Fourth time lucky."})
+      (deferred-at-dawn! "h0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Fourth time lucky." "Half-hour watch clear."]) (frequencies (contents))))
+
+    (it "does not follow a fifth pointer"
+      (held-record! {:id "h0" :state :finished :outcome :interrupted :resumed-by "h1"})
+      (held-record! {:id "h1" :state :finished :outcome :interrupted :resumed-by "h2"})
+      (held-record! {:id "h2" :state :finished :outcome :interrupted :resumed-by "h3"})
+      (held-record! {:id "h3" :state :finished :outcome :interrupted :resumed-by "h4"})
+      (held-record! {:id "h4" :state :finished :outcome :interrupted :resumed-by "h5"})
+      (held-record! {:id "h5" :state :finished :outcome :ok :reply "Too far."})
+      (deferred-at-dawn! "h0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Half-hour watch clear."]) (frequencies (contents))))
+
+    (it "fires without delivering when the held turn was absorbed into a running turn"
+      (held-record! {:id "held-0" :state :absorbed :outcome :ok})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Half-hour watch clear."]) (frequencies (contents)))
+      (should= {:state :absorbed :delivered? false}
+               (select-keys (entry :cron/held-settled) [:state :delivered?])))
+
+    ;; Delivered replies leave the turn record. A weather park keeps the job
+    ;; deferred until the agent settles the record, regardless of its age.
+    (defn- deferred-at! [last-run held-id]
+      (state/write-job-state! "/test/isaac" "watch-report" (cond-> {:last-status :deferred :last-error nil :held-id held-id}
+                                                             last-run (assoc :last-run last-run))))
+
+    (defn- read-record [id] (binding [turn-queue/*root* "/test/isaac"] (turn-queue/read-held id)))
+
+    (it "drops the delivered reply from the turn record, keeping its length"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (let [record (read-record "held-0")]
+        (should-not-contain :reply record)
+        (should= :delivered (:reply-cleared record))
+        (should= 17 (:reply-chars record))))
+
+    (it "drops the reply from the record the resume pointer led to"
+      (held-record! {:id "held-0" :state :finished :outcome :interrupted :resumed-by "held-0r"})
+      (held-record! {:id "held-0r" :state :finished :outcome :ok :reply "Dawn watch clear." :resumes "held-0"})
+      (deferred-at-dawn! "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= :delivered (:reply-cleared (read-record "held-0r")))
+      (should-not-contain :reply (read-record "held-0r"))
+      (should-not-contain :reply-cleared (read-record "held-0")))
+
+    (it "keeps the stored reply when the settle lost the race for the held id"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (deferred-at-dawn! "held-0")
+      (with-redefs-fn {#'sut/settle-deferred! (fn [& _] nil)}
+        #(tick-watch! {:response {:content "Half-hour watch clear."}}))
+      (should= "Dawn watch clear." (:reply (read-record "held-0"))))
+
+    (it "leaves an error record it settled untouched"
+      (held-record! {:id "held-0" :state :finished :outcome :error :reason "context length exceeded" :reply "partial"})
+      (deferred-at-dawn! "held-0")
+      (let [before (read-record "held-0")]
+        (tick-watch! {:response {:content "Half-hour watch clear."}})
+        (should= before (read-record "held-0"))))
+
+    (it "skips a tick during a short weather park"
+      (held-record! {:id "held-0" :state :suspended :outcome :ok})
+      (deferred-at! "2026-05-25T06:00:01-0700" "held-0")
+      (should= {:skipped? true :held-id "held-0"} (tick-watch! {:response {:content "x"}}))
+      (should= [] (contents))
+      (should-contain :cron/job-skipped (events))
+      (should-not-contain :cron/held-settled (events))
+      (should= "held-0" (:held-id (watch-state))))
+
+    (it "keeps a parked held turn past thirty minutes without firing a new tick"
+      (held-record! {:id "held-0" :state :suspended :outcome :ok})
+      (deferred-at! "2026-05-25T06:00:00-0700" "held-0")
+      (should= {:skipped? true :held-id "held-0"}
+               (tick-watch! {:response {:content "Half-hour watch clear."}}))
+      (should= [] (contents))
+      (should= :deferred (:last-status (watch-state)))
+      (should= "held-0" (:held-id (watch-state)))
+      (should-not-contain :cron/held-settled (events)))
+
+    (it "keeps a parked held turn even when its deferral time is unreadable"
+      (held-record! {:id "held-0" :state :suspended :outcome :ok})
+      (deferred-at! nil "held-0")
+      (should= {:skipped? true :held-id "held-0"}
+               (tick-watch! {:response {:content "Half-hour watch clear."}}))
+      (deferred-at! "dawn-ish" "held-0")
+      (should= {:skipped? true :held-id "held-0"}
+               (tick-watch! {:response {:content "Hour watch clear."}}))
+      (should= [] (contents))
+      (should= "held-0" (:held-id (watch-state))))
+
+    (it "settles a young finished held turn rather than waiting on it"
+      (held-record! {:id "held-0" :state :finished :outcome :ok :reply "Dawn watch clear."})
+      (deferred-at! "2026-05-25T06:20:00-0700" "held-0")
+      (tick-watch! {:response {:content "Half-hour watch clear."}})
+      (should= (frequencies ["Dawn watch clear." "Half-hour watch clear."]) (frequencies (contents))))
+
+    (it "settles a deferred job end-to-end: a real busy session, queue, worker and grover"
+      (grover/install-test-fixture!)
+      (grover/enqueue! [{:type "text" :content "Dawn watch clear." :model "echo"}])
+      (let [ss  (store/create "/test/isaac")
+            cfg {:defaults  {:frequencies {:crew "main"} :crew {:model "grover"}}
+                 :crew      {"main" {:model :grover :soul "You are Atticus."}}
+                 :models    {"grover" {:model "echo" :provider :grover :context-window 32768}}
+                 :providers {:grover {:api :grover :auth "none"}}}
+            job {:crew "main" :prompt "File the dawn watch." :comm "longwave" :to "captain"
+                 :session "watch" :create :never}]
+        (nexus/register! [:sessions :store] ss)
+        (config/dangerously-install-config! cfg "spec")
+        (try
+          (store/open-session! ss "watch" {:crew "main" :config cfg})
+          (should (store/mark-in-flight! ss "watch"))
+          (let [result (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job
+                                        (java.time.ZonedDateTime/parse "2026-05-25T06:00:00-07:00[America/Phoenix]"))
+                held   (:held-id result)]
+            (should= :waiting-session (:reason result))
+            (should= {:last-status :deferred :held-id held} (select-keys (watch-state) [:last-status :held-id]))
+            (store/clear-in-flight! ss "watch")
+            (binding [turn-queue/*root* "/test/isaac"]
+              (worker/tick! {:now (java.time.Instant/parse "2026-05-25T13:00:01Z")})
+              (worker/await-idle! 10000)
+              (should= :finished (:state (turn-queue/read-held held))))
+            (should= {:last-run    "2026-05-25T06:00:00-0700"
+                      :last-status :succeeded
+                      :last-error  nil}
+                     (watch-state))
+            (should= [{:comm "longwave" :to "captain" :content "Dawn watch clear."}] (delivered)))
+          (finally (config/dangerously-install-config! nil "spec")))))
+
+    ;; experiments/weather-resume-close: a held turn that parks on weather has
+    ;; not ended. Cron keeps the job deferred; the agent's weather resume
+    ;; finishes the record with the reply, and the next tick delivers it.
+    (it "keeps a deferred job waiting when its queued turn parks on weather"
+      (let [cron-comm (fire-deferred!)]
+        (comm/on-turn-end cron-comm "session-1" {:stopReason "suspended" :ended-by :provider-unavailable
+                                                 :unavailable? true :reason :wall})
+        (should= {:last-run    "2026-05-25T06:00:00-0700"
+                  :last-status :deferred
+                  :last-error  nil
+                  :held-id     "held-1"}
+                 (watch-state))
+        (should= [] (delivered))
+        (should-not-contain :cron/job-failed (events))))
+
+    (it "keeps waiting on a park that ends before the deferral is recorded"
+      (fire-deferred! (fn [c] (comm/on-turn-end c "session-1" {:stopReason "suspended" :unavailable? true :reason :wall})))
+      (should= {:last-status :deferred :held-id "held-1"} (select-keys (watch-state) [:last-status :held-id]))
+      (should-not-contain :cron/job-failed (events)))
+
+    (it "preserves the first reply after a weather outage exceeds thirty minutes"
+      (grover/install-test-fixture!)
+      (grover/enqueue! [{:type "unavailable" :reason "wall" :retry-after-ms 60000 :model "echo"}
+                        {:type "text" :content "First watch." :model "echo"}
+                        {:type "text" :content "Second watch." :model "echo"}])
+      (let [ss (store/create "/test/isaac")
+            cfg {:defaults {:frequencies {:crew "main"} :crew {:model "grover"}}
+                 :crew {"main" {:model :grover :soul "You are Atticus."}}
+                 :models {"grover" {:model "echo" :provider :grover :context-window 32768}}
+                 :providers {:grover {:api :grover :auth "none"}}}
+            job {:crew "main" :prompt "File the watch." :comm "longwave" :to "captain"
+                 :session "watch" :create :never}
+            at #(java.time.ZonedDateTime/parse (str "2026-05-25T" % "-07:00[America/Phoenix]"))]
+        (nexus/register! [:sessions :store] ss)
+        (config/dangerously-install-config! cfg "spec")
+        (try
+          (store/open-session! ss "watch" {:crew "main" :config cfg})
+          (should (store/mark-in-flight! ss "watch"))
+          (let [first-id (:held-id (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "06:00:00")))]
+            (store/clear-in-flight! ss "watch")
+            (binding [turn-queue/*root* "/test/isaac"]
+              (worker/tick! {:now (java.time.Instant/parse "2026-05-25T13:00:01Z")})
+              (worker/await-idle! 10000)
+              (should= :suspended (:state (turn-queue/read-held first-id))))
+            (let [second-result (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "06:31:00"))
+                  second-id (:held-id second-result)
+                  status-after-second (:last-status (watch-state))
+                  marker-after-second (store/get-turn-marker ss "watch")]
+              (binding [turn-queue/*root* "/test/isaac"]
+                (when second-id
+                  (worker/tick! {:now (java.time.Instant/parse "2026-05-25T13:31:01Z")})
+                  (worker/await-idle! 10000))
+                (when-let [retry-at (:retry-at (store/get-turn-marker ss "watch"))]
+                  (worker/sweep-tick! {:now (.plusSeconds (java.time.Instant/parse retry-at) 1)})))
+              (when (= :finished (:state (read-record first-id)))
+                (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "07:02:00")))
+              (should= {:skipped? true :held-id first-id} second-result)
+              (should= :deferred status-after-second)
+              (should= first-id (:turn-id marker-after-second))
+              (should= :finished (:state (read-record first-id)))
+              (should= first-id second-id)
+              (should= 1 (count (filter #{"First watch."} (contents))))
+              (should= 1 (count (filter #{"Second watch."} (contents))))
+              (should= :delivered (:reply-cleared (read-record first-id)))
+              (should-not-contain :held-id (watch-state))
+              (should-not-contain :cron/job-failed (events))))
+          (finally (grover/reset-queue!)
+                   (config/dangerously-install-config! nil "spec")))))
+
+    (it "delivers a parked held turn's reply once after the weather resume, end-to-end"
+      (grover/install-test-fixture!)
+      (grover/enqueue! [{:type "unavailable" :reason "wall" :retry-after-ms 60000 :model "echo"}
+                        {:type "text" :content "Dawn watch clear." :model "echo"}
+                        {:type "text" :content "Half-hour watch clear." :model "echo"}
+                        {:type "text" :content "Hour watch clear." :model "echo"}])
+      (let [ss  (store/create "/test/isaac")
+            cfg {:defaults  {:frequencies {:crew "main"} :crew {:model "grover"}}
+                 :crew      {"main" {:model :grover :soul "You are Atticus."}}
+                 :models    {"grover" {:model "echo" :provider :grover :context-window 32768}}
+                 :providers {:grover {:api :grover :auth "none"}}}
+            job {:crew "main" :prompt "File the dawn watch." :comm "longwave" :to "captain"
+                 :session "watch" :create :never}
+            at  #(java.time.ZonedDateTime/parse (str "2026-05-25T" % "-07:00[America/Phoenix]"))
+            dawn-count #(count (filter #{"Dawn watch clear."} (contents)))]
+        (nexus/register! [:sessions :store] ss)
+        (config/dangerously-install-config! cfg "spec")
+        (try
+          (store/open-session! ss "watch" {:crew "main" :config cfg})
+          (should (store/mark-in-flight! ss "watch"))
+          (let [held (:held-id (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "06:00:00")))]
+            (store/clear-in-flight! ss "watch")
+            (binding [turn-queue/*root* "/test/isaac"]
+              (worker/tick! {:now (java.time.Instant/parse "2026-05-25T13:00:01Z")})
+              (worker/await-idle! 10000)
+              (should= :suspended (:state (turn-queue/read-held held))))
+            (should= {:last-status :deferred :held-id held} (select-keys (watch-state) [:last-status :held-id]))
+            (should= {:skipped? true :held-id held}
+                     (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "06:10:00")))
+            ;; The park stamps its retry time from the wall clock; sweep just after it.
+            (binding [turn-queue/*root* "/test/isaac"]
+              (worker/sweep-tick! {:now (.plusSeconds (java.time.Instant/parse (:retry-at (store/get-turn-marker ss "watch"))) 1)})
+              (should= :finished (:state (turn-queue/read-held held))))
+            (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "06:30:00"))
+            (should= 1 (dawn-count))
+            (should-contain {:comm "longwave" :to "captain" :content "Dawn watch clear."} (delivered))
+            (should= :delivered (:reply-cleared (read-record held)))
+            (#'sut/fire-job! {:root "/test/isaac"} cfg "watch-report" job (at "07:00:00"))
+            (should= 1 (dawn-count))
+            (should= (frequencies ["Dawn watch clear." "Half-hour watch clear." "Hour watch clear."])
+                     (frequencies (contents))))
+          (finally (config/dangerously-install-config! nil "spec"))))))
 
   (it "records a nested echo reply as succeeded and clears a previous failure"
     (state/write-job-state! "/test/isaac" "health-check" {:last-run    "2026-05-24T09:00:00-0700"

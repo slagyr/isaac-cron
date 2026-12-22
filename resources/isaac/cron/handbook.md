@@ -213,9 +213,8 @@ together, and a job with neither simply runs its turn with no delivery — the
 reply lands only in the session's transcript. Delivery is queued, not sent
 synchronously: cron enqueues `{comm, to, content}` after a successful turn,
 and a separate delivery worker (owned by `isaac.agent`) sends it. The turn
-itself always runs headless, through the null comm, regardless of `comm`/
-`to` — those fields only control where the *finished reply* is delivered
-afterward, not which comm the turn is attributed to while running.
+runs headless: `comm` and `to` control where the *finished reply* is delivered,
+not where partial output goes while the turn is running.
 
 A turn that errors, times out, or comes back with no assistant text enqueues
 **no** delivery — see Job state, below, for how that outcome is recorded.
@@ -242,25 +241,37 @@ concern, not cron's — check that comm's own chapter and log stream.
 
 Each job's last outcome is runtime **state**, not config: it lives at
 `<root>/cron.edn`, one entry per job name, with `last-run` (the scheduled
-time, not wall-clock fire time), `last-status` (`:succeeded` or `:failed`),
-and `last-error` (nil on success; a short reason otherwise — a provider wall,
-a provider error message, or `"empty assistant reply"` when the turn produced
-no usable text). A later successful run clears a prior failure's error.
+time, not wall-clock fire time), `last-status` (`:deferred`, `:succeeded`,
+`:degraded`, or `:failed`), and `last-error` (nil when deferred or successful;
+a short reason otherwise). A later successful run clears a prior error.
+
+When a turn is queued behind a busy session, cron records `:deferred` and
+its `held-id`. A recurring job skips later ticks while that turn is queued,
+running, or paused because a provider is unavailable. There is no age limit
+on that pause. If the turn finishes without its original completion channel,
+the next tick checks the saved record before it starts a new turn. Cron
+queues any stored reply for the configured destination and clears the text
+from the record.
+Isaac Agent retains an undelivered stored reply for eight days after the
+turn finishes, so a job with a longer interval may miss it.
+
 Being state, it's not reachable through `handbook__configure`/`config get`,
 and whether a crew running inside Isaac can read `<root>/cron.edn` directly
 depends on whether that path falls inside its allowed filesystem area
 `[verify]`.
 
-**How to verify.** There's no dedicated CLI command for cron state; the
-`server` log stream records the same failures as they happen
-(`:cron/job-failed` with `job`, `outcome`, and `message`) via `isaac logs
-server`, which is reachable without touching the state file directly.
+**How to verify.** `isaac cron list` shows the last status. For details, use
+`isaac logs server` and look for `:cron/job-deferred`, `:cron/job-skipped`,
+`:cron/held-settled`, or `:cron/job-failed` for the job.
 
 ### Troubleshooting
 
 - **A job's last-run doesn't match when you expected it to fire.** `last-run`
   records the *scheduled* time, not the moment the handler actually executed
   — a few seconds of poll latency is normal and not a bug.
+- **A recurring job stays deferred.** Check the session for a queued turn or
+  a provider outage. If the turn is paused indefinitely, an operator must
+  restore provider access or cancel the turn; waiting alone does not expire it.
 - **`last-status` is `:failed` but the session shows an assistant reply.**
   Success requires a non-empty assistant reply with no error and no
   provider-unavailable condition — a technically-present but blank reply is
